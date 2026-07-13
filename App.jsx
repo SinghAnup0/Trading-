@@ -1,103 +1,152 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import OrderForm from './OrderForm';
+import StockList from './StockList';
+import Portfolio from './Portfolio';
+import TradeHistory from './TradeHistory';
+import { supabase } from './lib/supabaseClient';
+import { STARTING_BALANCE } from './lib/stocks';
+import { useLivePrices } from './lib/useLivePrices';
 
 export default function App() {
-  // Free, virtual starting cash balance in Indian Rupees (₹1 Lakh)
-  const [balance, setBalance] = useState(100000.00);
-  
-  // Track Indian stocks owned
-  const [portfolio, setPortfolio] = useState({});
-  
-  // A mock price for testing (e.g., Reliance stock trading around ₹2450)
-  const currentMockPrice = 2450.00; 
+  const livePrices = useLivePrices();
+  const [trades, setTrades] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [selectedTicker, setSelectedTicker] = useState('TATASTEEL');
 
-  const handleTrade = (trade) => {
-    const { ticker, quantity, type, price } = trade;
-    const totalCost = quantity * price;
+  // Load trades from Supabase on mount
+  useEffect(() => {
+    (async () => {
+      const { data, error } = await supabase
+        .from('trades')
+        .select('*')
+        .order('created_at', { ascending: true });
 
-    setPortfolio((prevPortfolio) => {
-      const updatedPortfolio = { ...prevPortfolio };
-      const currentAsset = updatedPortfolio[ticker] || { quantity: 0, avgPrice: 0 };
+      if (error) {
+        setError('Failed to load trade history: ' + error.message);
+      } else {
+        setTrades(data || []);
+      }
+      setLoading(false);
+    })();
+  }, []);
 
-      if (type === 'BUY') {
-        setBalance((prev) => prev - totalCost);
-        const newQuantity = currentAsset.quantity + quantity;
-        const newAvgPrice = ((currentAsset.quantity * currentAsset.avgPrice) + totalCost) / newQuantity;
-        updatedPortfolio[ticker] = { quantity: newQuantity, avgPrice: Number(newAvgPrice.toFixed(2)) };
-      } else if (type === 'SELL') {
-        if (!updatedPortfolio[ticker] || updatedPortfolio[ticker].quantity < quantity) {
-          alert("You don't own enough shares of this stock to sell!");
-          return prevPortfolio;
-        }
-        setBalance((prev) => prev + totalCost);
-        const newQuantity = currentAsset.quantity - quantity;
-        if (newQuantity === 0) {
-          delete updatedPortfolio[ticker];
+  // Derive portfolio and balance from the trade feed — single source of truth
+  const { portfolio, balance } = useMemo(() => {
+    let bal = STARTING_BALANCE;
+    const holdings = {};
+
+    for (const t of trades) {
+      const total = t.quantity * Number(t.price);
+
+      if (t.type === 'BUY') {
+        bal -= total;
+        const cur = holdings[t.ticker] || { quantity: 0, avgPrice: 0 };
+        const newQty = cur.quantity + t.quantity;
+        const newAvg = ((cur.quantity * cur.avgPrice) + total) / newQty;
+        holdings[t.ticker] = { quantity: newQty, avgPrice: Number(newAvg.toFixed(2)) };
+      } else if (t.type === 'SELL') {
+        bal += total;
+        const cur = holdings[t.ticker];
+        if (!cur) continue;
+        const newQty = cur.quantity - t.quantity;
+        if (newQty <= 0) {
+          delete holdings[t.ticker];
         } else {
-          updatedPortfolio[ticker] = { ...currentAsset, quantity: newQuantity };
+          holdings[t.ticker] = { ...cur, quantity: newQty };
         }
       }
-      return updatedPortfolio;
-    });
-  };
+    }
+
+    return { portfolio: holdings, balance: bal };
+  }, [trades]);
+
+  // Owned quantities map for quick lookup in OrderForm
+  const ownedTickers = useMemo(() => {
+    const m = {};
+    for (const [ticker, data] of Object.entries(portfolio)) {
+      m[ticker] = data.quantity;
+    }
+    return m;
+  }, [portfolio]);
+
+  const handleTrade = useCallback(async (trade) => {
+    const { ticker, quantity, type, price } = trade;
+
+    const { data, error } = await supabase
+      .from('trades')
+      .insert({ ticker, quantity, price, type })
+      .select()
+      .single();
+
+    if (error) {
+      setError('Trade failed: ' + error.message);
+      return;
+    }
+
+    setError('');
+    setTrades((prev) => [...prev, data]);
+  }, []);
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center">
+        <div className="text-slate-400 animate-pulse">Loading your trading desk…</div>
+      </div>
+    );
+  }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-8 font-sans">
-      <header className="mb-8 border-b border-slate-800 pb-4 flex justify-between items-center">
+    <div className="min-h-screen bg-slate-950 text-slate-100 p-4 md:p-8 font-sans">
+      <header className="mb-8 border-b border-slate-800 pb-4 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
-          <h1 className="text-2xl font-bold bg-gradient-to-r from-orange-400 via-white to-green-400 bg-clip-text text-transparent">
+          <h1 className="text-2xl md:text-3xl font-bold bg-gradient-to-r from-orange-400 via-white to-green-400 bg-clip-text text-transparent">
             DesiTrader Simulator
           </h1>
-          <p className="text-xs text-slate-400">Paper Trading App for NSE / BSE</p>
+          <p className="text-xs text-slate-400 mt-1">Paper Trading App for NSE / BSE · Live simulated prices</p>
         </div>
-        <div className="text-right">
-          <p className="text-xs text-slate-400 uppercase font-semibold">Available Virtual Funds</p>
-          <p className="text-2xl font-mono text-emerald-400">₹{balance.toLocaleString('en-IN', {minimumFractionDigits: 2})}</p>
+        <div className="flex gap-6">
+          <div className="text-right">
+            <p className="text-xs text-slate-400 uppercase font-semibold tracking-wide">Available Cash</p>
+            <p className="text-2xl font-mono text-emerald-400">₹{balance.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</p>
+          </div>
         </div>
       </header>
 
-      <main className="grid grid-cols-1 md:grid-cols-3 gap-8">
-        <div className="md:col-span-2 space-y-6">
-          <div className="p-6 bg-slate-900 rounded-xl border border-slate-800">
-            <h2 className="text-lg font-bold mb-4 text-slate-300">Your Demat Holdings</h2>
-            
-            {Object.keys(portfolio).length === 0 ? (
-              <p className="text-slate-500 italic">No shares in your Demat account yet. Place a buy order to begin!</p>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-800 text-slate-400 text-xs uppercase">
-                      <th className="pb-3">Stock</th>
-                      <th className="pb-3">Qty</th>
-                      <th className="pb-3">Avg Buy Price</th>
-                      <th className="pb-3">Current Value</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800/50 text-sm">
-                    {Object.entries(portfolio).map(([ticker, data]) => (
-                      <tr key={ticker}>
-                        <td className="py-3 font-bold text-cyan-400">{ticker}.NS</td>
-                        <td className="py-3 font-mono">{data.quantity}</td>
-                        <td className="py-3 font-mono">₹{data.avgPrice}</td>
-                        <td className="py-3 font-mono text-emerald-400">
-                          ₹{(data.quantity * currentMockPrice).toFixed(2)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
+      {error && (
+        <div className="mb-6 text-rose-300 text-sm bg-rose-950/40 border border-rose-900/50 rounded-lg p-3">
+          {error}
+        </div>
+      )}
+
+      <main className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+        {/* Left column: Market watch + Trade history */}
+        <div className="lg:col-span-4 space-y-6">
+          <StockList
+            livePrices={livePrices}
+            onSelect={setSelectedTicker}
+            selectedTicker={selectedTicker}
+          />
+          <TradeHistory trades={trades} />
         </div>
 
-        <div className="flex justify-center md:justify-end">
-          <OrderForm 
-            currentPrice={currentMockPrice} 
-            balance={balance} 
-            onExecuteTrade={handleTrade} 
-          />
+        {/* Center column: Portfolio */}
+        <div className="lg:col-span-5 space-y-6">
+          <Portfolio portfolio={portfolio} livePrices={livePrices} />
+        </div>
+
+        {/* Right column: Order ticket */}
+        <div className="lg:col-span-3">
+          <div className="sticky top-4">
+            <OrderForm
+              livePrices={livePrices}
+              balance={balance}
+              onExecuteTrade={handleTrade}
+              ownedTickers={ownedTickers}
+              key={selectedTicker}
+              ticker={selectedTicker}
+            />
+          </div>
         </div>
       </main>
     </div>
